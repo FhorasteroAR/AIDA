@@ -106,46 +106,29 @@ function fia_substr($str, $start, $length = null) {
  * Traduce la consulta del usuario al inglés antes de enviarla al assistant,
  * y traduce la respuesta del assistant al español antes de devolverla.
  * Esto optimiza el uso de tokens ya que el inglés es más compacto.
+ *
+ * Usa MyMemory (mymemory.translated.net): servicio gratuito que no consume
+ * créditos de OpenAI ni requiere clave de API propia.
  */
 
 /**
- * Llama a la API de OpenAI Chat Completions para traducir texto.
+ * Traduce texto vía MyMemory API (gratuita, sin créditos de OpenAI).
  *
  * @param string $text     Texto a traducir.
- * @param string $source   Idioma de origen ('Spanish' o 'English').
- * @param string $target   Idioma destino ('English' o 'Spanish').
- * @param string $api_key  Clave de API de OpenAI.
+ * @param string $langpair Par de idiomas en formato 'origen|destino' (ej. 'es|en').
  * @return string          Texto traducido, o el original si la traducción falla.
  */
-function fia_translate($text, $source, $target, $api_key) {
+function fia_translate($text, $langpair) {
     if (empty(trim($text))) {
         return $text;
     }
 
-    $body = wp_json_encode([
-        'model' => 'gpt-4o-mini',
-        'messages' => [
-            [
-                'role'    => 'system',
-                'content' => "You are a professional translator. Translate the following text from {$source} to {$target}. Return only the translated text, with no explanations or additional content.",
-            ],
-            [
-                'role'    => 'user',
-                'content' => $text,
-            ],
-        ],
-        'max_tokens'  => 1024,
-        'temperature' => 0,
-    ]);
+    $url = add_query_arg([
+        'q'        => $text,
+        'langpair' => $langpair,
+    ], 'https://api.mymemory.translated.net/get');
 
-    $response = wp_remote_post('https://api.openai.com/v1/chat/completions', [
-        'headers' => [
-            'Authorization' => 'Bearer ' . $api_key,
-            'Content-Type'  => 'application/json',
-        ],
-        'body'    => $body,
-        'timeout' => 15,
-    ]);
+    $response = wp_remote_get($url, ['timeout' => 10]);
 
     if (is_wp_error($response)) {
         fia_chat_log_event('translation_error', $response->get_error_message());
@@ -153,17 +136,24 @@ function fia_translate($text, $source, $target, $api_key) {
     }
 
     $data = json_decode(wp_remote_retrieve_body($response), true);
-    $translated = $data['choices'][0]['message']['content'] ?? '';
+
+    // responseStatus 200 = éxito; cualquier otro valor indica error.
+    if (($data['responseStatus'] ?? 0) !== 200) {
+        fia_chat_log_event('translation_error', 'MyMemory status: ' . ($data['responseStatus'] ?? 'unknown'));
+        return $text;
+    }
+
+    $translated = $data['responseData']['translatedText'] ?? '';
 
     return (trim($translated) !== '') ? trim($translated) : $text;
 }
 
-function fia_translate_to_english($text, $api_key) {
-    return fia_translate($text, 'Spanish', 'English', $api_key);
+function fia_translate_to_english($text) {
+    return fia_translate($text, 'es|en');
 }
 
-function fia_translate_to_spanish($text, $api_key) {
-    return fia_translate($text, 'English', 'Spanish', $api_key);
+function fia_translate_to_spanish($text) {
+    return fia_translate($text, 'en|es');
 }
 
 /**
@@ -610,7 +600,7 @@ function fia_chat_ask($request) {
     /**
      * 9b) Traducción ES → EN para optimizar tokens en el assistant.
      */
-    $message_en = fia_translate_to_english($message, $api_key);
+    $message_en = fia_translate_to_english($message);
 
     $headers = [
         'Authorization' => 'Bearer ' . $api_key,
@@ -762,7 +752,7 @@ function fia_chat_ask($request) {
     /**
      * 17) Traducción EN → ES de la respuesta del assistant.
      */
-    $reply = fia_translate_to_spanish($reply, $api_key);
+    $reply = fia_translate_to_spanish($reply);
 
     /**
      * 18) Límite duro de longitud de respuesta.
